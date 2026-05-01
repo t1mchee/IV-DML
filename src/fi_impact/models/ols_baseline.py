@@ -77,7 +77,7 @@ def prepare(df: pl.DataFrame | None = None) -> pl.DataFrame:
     )
     daily_vol = df.group_by("day").agg(pl.col("vol_proxy_5d").median().alias("daily_vol")).sort("day")
     daily_vol = daily_vol.with_columns(
-        pl.col("daily_vol").qcut(4, labels=["q1", "q2", "q3", "q4"]).alias("vol_quartile")
+        pl.col("daily_vol").qcut(4, labels=["q1", "q2", "q3", "q4"], allow_duplicates=True).alias("vol_quartile")
     )
     df = df.join(daily_vol.select("day", "vol_quartile"), on="day", how="left")
     return df
