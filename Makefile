@@ -5,6 +5,7 @@ UV := uv
 help:
 	@echo "Targets:"
 	@echo "  make data       - run all ingest modules (Phase 1)"
+	@echo "  make data-cached - re-clean from cached raw files (no network)"
 	@echo "  make features   - build analysis-ready features (Phase 2)"
 	@echo "  make estimate   - run OLS baseline + IV-DML (Phases 3-4)"
 	@echo "  make memo       - render the one-page memo (Phase 6)"
@@ -18,7 +19,10 @@ all: data features estimate memo
 	@echo "[all] pipeline complete"
 
 data:
-	@echo "[data] stub — Phase 1 not implemented"
+	$(UV) run python -m fi_impact.ingest
+
+data-cached:
+	$(UV) run python -m fi_impact.ingest --skip-network
 
 features:
 	@echo "[features] stub — Phase 2 not implemented"
