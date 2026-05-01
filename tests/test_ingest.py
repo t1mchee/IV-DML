@@ -10,8 +10,8 @@ import polars as pl
 import pytest
 
 from fi_impact.ingest import (
-    cme_ff_futures,
-    cme_ty_ticks,
+    bauer_swanson_mps,
+    databento_zn,
     fomc,
     fred,
     macro_releases,
@@ -167,49 +167,129 @@ def test_nyfed_fr2004_clean_validate(tmp_path: Path) -> None:
     assert df.height == 2
 
 
-# ---------- cme stubs ----------
+# ---------- bauer_swanson_mps ----------
 
 
-def test_cme_ty_ticks_validate_against_fixture() -> None:
+def test_bauer_swanson_clean_validate(tmp_path: Path) -> None:
+    """Build a minimal xlsx fixture matching the FOMC sheet schema."""
+    import openpyxl as ox
+
+    wb = ox.Workbook()
+    ws = wb.active
+    ws.title = bauer_swanson_mps.SHEET
+    headers = [
+        "Date",
+        "Time",
+        "Unscheduled",
+        "FF1",
+        "FF2",
+        "ED1",
+        "ED2",
+        "ED3",
+        "ED4",
+        "SP500",
+        "SP500 emini",
+        "TNOTE02",
+        "TNOTE05",
+        "TNOTE10",
+        "TBOND",
+        "MPS",
+        "MPS_ORTH",
+        "NFP_SURP",
+        "NFP_12M",
+        "SP500_3M",
+        "SLOPE_3M",
+        "BCOM_3M",
+        "TR_SKEW",
+    ]
+    ws.append(headers)
+    # one scheduled meeting + one unscheduled
+    ws.append(
+        [
+            dt.date(2020, 3, 15),
+            "17:00",
+            1,
+            -0.10,
+            -0.10,
+            0.05,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.05,
+            0,
+            -0.08,
+            -0.07,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    )
+    ws.append(
+        [
+            dt.date(2024, 1, 31),
+            "14:00",
+            0,
+            0.005,
+            0.01,
+            0.01,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.02,
+            0,
+            0.012,
+            0.010,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    )
+    raw = tmp_path / "mps.xlsx"
+    wb.save(raw)
+    df = bauer_swanson_mps.clean(raw)
+    bauer_swanson_mps.validate(df)
+    assert df.height == 2
+    # row[1] = the scheduled 2024 meeting; MPS_ORTH = 0.010 pct → 1.0 bp
+    sched = df.filter(~pl.col("is_unscheduled"))
+    assert abs(sched["mps_orth_bp"][0] - 1.0) < 1e-6
+
+
+# ---------- databento_zn ----------
+
+
+def test_databento_zn_run_raises_without_confirm() -> None:
+    """`run()` (the orchestrator entry) refuses without explicit cost confirm."""
+    with pytest.raises(NotImplementedError, match="cost-gated"):
+        databento_zn.run()
+
+
+def test_databento_zn_validate_against_fixture() -> None:
     df = pl.DataFrame(
         {
-            "ts_utc": [dt.datetime(2024, 3, 15, 13, 30, 0, 100)],
-            "contract": ["ZNH4"],
-            "price": [110.5],
-            "size": [10],
-            "aggressor_side": ["B"],
-            "bid_price": [110.484375],
-            "bid_size": [50],
-            "ask_price": [110.515625],
-            "ask_size": [60],
-            "is_front_month": [True],
-            "crosses_roll": [False],
+            "ts_event": [
+                dt.datetime(2024, 3, 15, 13, 30, 0, tzinfo=dt.UTC),
+                dt.datetime(2024, 3, 15, 13, 30, 1, tzinfo=dt.UTC),
+            ],
+            "price": [110.5, 110.515625],
+            "size": [10, 5],
+            "side": ["A", "A"],
+            "signed_size": [10, 5],
+            "instrument_id": [12345, 12345],
         },
-        schema=cme_ty_ticks.SCHEMA,
+        schema=databento_zn.SCHEMA,
     )
-    cme_ty_ticks.validate(df)
-
-
-def test_cme_ty_ticks_download_raises() -> None:
-    with pytest.raises(NotImplementedError):
-        cme_ty_ticks.download()
-
-
-def test_cme_ff_futures_validate_against_fixture() -> None:
-    df = pl.DataFrame(
-        {
-            "settle_date": [dt.date(2024, 3, 15)],
-            "contract": ["ZQH4"],
-            "expiry_year": [2024],
-            "expiry_month": [3],
-            "settle_price": [94.7],
-            "implied_rate_pct": [5.3],
-        },
-        schema=cme_ff_futures.SCHEMA,
-    )
-    cme_ff_futures.validate(df)
-
-
-def test_cme_ff_futures_download_raises() -> None:
-    with pytest.raises(NotImplementedError):
-        cme_ff_futures.download()
+    databento_zn.validate(df)

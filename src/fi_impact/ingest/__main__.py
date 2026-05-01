@@ -15,8 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import (
-    cme_ff_futures,
-    cme_ty_ticks,
+    bauer_swanson_mps,
+    databento_zn,
     fomc,
     fred,
     macro_releases,
@@ -32,8 +32,8 @@ REGISTRY: dict[str, Callable[..., Path]] = {
     "fomc": fomc.run,
     "macro_releases": macro_releases.run,
     "nyfed_fr2004": nyfed_fr2004.run,
-    "cme_ty_ticks": cme_ty_ticks.run,
-    "cme_ff_futures": cme_ff_futures.run,
+    "bauer_swanson_mps": bauer_swanson_mps.run,
+    "databento_zn": databento_zn.run,  # cost-gated; raises unless --confirm-cost is set
 }
 
 
@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="fi_impact.ingest")
     ap.add_argument("modules", nargs="*", help=f"subset of: {', '.join(REGISTRY)}")
     ap.add_argument("--skip-network", action="store_true", help="reuse cached raw files")
+    ap.add_argument(
+        "--confirm-cost", type=float, default=0.0, help="authorize Databento downloads up to this USD amount"
+    )
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
@@ -56,7 +59,10 @@ def main(argv: list[str] | None = None) -> int:
     for name in targets:
         log.info("=== %s ===", name)
         try:
-            REGISTRY[name](skip_network=args.skip_network)
+            if name == "databento_zn" and args.confirm_cost > 0:
+                databento_zn.run_with_confirm(confirm_cost_usd=args.confirm_cost)
+            else:
+                REGISTRY[name](skip_network=args.skip_network)
         except NotImplementedError as e:
             log.warning("%s: SKIPPED — %s", name, e)
             skipped.append(name)
