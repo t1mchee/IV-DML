@@ -28,7 +28,7 @@ features:
 	$(UV) run python -m fi_impact.features
 
 estimate:
-	@echo "[estimate] stub — Phases 3-4 not implemented"
+	$(UV) run python -m fi_impact.models
 
 memo:
 	@echo "[memo] stub — Phase 6 not implemented"
