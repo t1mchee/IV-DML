@@ -25,7 +25,7 @@ data-cached:
 	$(UV) run python -m fi_impact.ingest --skip-network
 
 features:
-	@echo "[features] stub — Phase 2 not implemented"
+	$(UV) run python -m fi_impact.features
 
 estimate:
 	@echo "[estimate] stub — Phases 3-4 not implemented"
