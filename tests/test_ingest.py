@@ -277,18 +277,51 @@ def test_databento_zn_run_raises_without_confirm() -> None:
         databento_zn.run()
 
 
-def test_databento_zn_validate_against_fixture() -> None:
-    df = pl.DataFrame(
+def test_databento_zn_aggregate_to_minute_bars(tmp_path: Path) -> None:
+    """Synthetic trades → 1-min bars + correct tick-rule signing."""
+    trades = pl.DataFrame(
         {
             "ts_event": [
                 dt.datetime(2024, 3, 15, 13, 30, 0, tzinfo=dt.UTC),
-                dt.datetime(2024, 3, 15, 13, 30, 1, tzinfo=dt.UTC),
+                dt.datetime(2024, 3, 15, 13, 30, 5, tzinfo=dt.UTC),
+                dt.datetime(2024, 3, 15, 13, 30, 30, tzinfo=dt.UTC),
+                dt.datetime(2024, 3, 15, 13, 31, 0, tzinfo=dt.UTC),
             ],
-            "price": [110.5, 110.515625],
-            "size": [10, 5],
-            "side": ["A", "A"],
-            "signed_size": [10, 5],
-            "instrument_id": [12345, 12345],
+            "price": [110.50, 110.515625, 110.50, 110.484375],
+            "size": [10, 5, 8, 3],
+        }
+    )
+    pq = tmp_path / "trades.parquet"
+    trades.write_parquet(pq)
+    bars = databento_zn._aggregate_to_minute_bars(pq)
+    assert bars.height == 2
+    # First minute: open=110.50, high=110.515625, low=110.50, close=110.50
+    # Tick rule signs: row0 dir=null (carry 0), row1 dir=+1, row2 dir=-1
+    # signed_volume(min0) = 0*10 + 1*5 + (-1)*8 = -3
+    row0 = bars.row(0, named=True)
+    assert row0["open"] == 110.50 and row0["high"] == 110.515625
+    assert row0["low"] == 110.50 and row0["close"] == 110.50
+    assert row0["volume"] == 23 and row0["signed_volume"] == -3
+    assert row0["n_trades"] == 3
+    # Second minute: row3 price 110.484375 < prior 110.50 → dir=-1, signed=-3
+    row1 = bars.row(1, named=True)
+    assert row1["volume"] == 3 and row1["signed_volume"] == -3 and row1["n_trades"] == 1
+
+
+def test_databento_zn_validate_against_fixture() -> None:
+    df = pl.DataFrame(
+        {
+            "minute": [
+                dt.datetime(2024, 3, 15, 13, 30, tzinfo=dt.UTC),
+                dt.datetime(2024, 3, 15, 13, 31, tzinfo=dt.UTC),
+            ],
+            "open": [110.50, 110.51],
+            "high": [110.515625, 110.53],
+            "low": [110.484375, 110.50],
+            "close": [110.51, 110.52],
+            "volume": [120, 80],
+            "signed_volume": [40, -10],
+            "n_trades": [25, 18],
         },
         schema=databento_zn.SCHEMA,
     )

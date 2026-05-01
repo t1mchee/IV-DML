@@ -1,19 +1,29 @@
 """CME ZN (10y T-Note futures) intraday data from Databento.
 
-Replaces the cme_ty_ticks stub. Pulls trades or top-of-book from Databento's
-GLBX.MDP3 dataset for the front-month continuous contract (`ZN.c.0`). Roll
-behavior is built in by Databento (smart roll on volume/open-interest).
+Replaces the cme_ty_ticks stub. Pulls trades from Databento's GLBX.MDP3 dataset
+for the front-month continuous contract (`ZN.c.0`). Roll behavior is built in
+by Databento (smart roll on volume/open-interest).
 
 COST GATE: download() is skipped by `make data` orchestration unless invoked
 directly with --confirm-cost. This avoids accidental billing — every call
 fetches a cost estimate first, compares to confirm_cost_usd, and only proceeds
 if the estimate fits.
 
-Default plan (matches Phase 1 recommendation): schema=`trades`, 2020-01-02 to
-present, ~$131 on Databento pricing. Tick-rule signing in clean(): aggressor
-side inferred from price change vs prior trade (uptick=buy, downtick=sell,
-zero-tick=carry forward). Approximate Lee-Ready that's standard for trades-only
-data.
+Pipeline:
+  download()  - Databento .dbn.zst → data/raw/databento_zn/trades_*.dbn.zst
+  _to_trades_parquet()  - decode dbn → data/raw/databento_zn/trades_*.parquet
+                          (Rust-side streaming via Databento's to_parquet)
+  clean()  - polars LazyFrame aggregates trades → 1-minute bars with tick-rule
+             signed flow. Output: data/interim/databento_zn.parquet (small).
+
+The 1-minute layout is what Phase 2 needs (returns + signed volume at 1/5/30
+min). Trades are NOT kept in interim — the raw .dbn and intermediate trades
+parquet stay under data/raw and can be re-aggregated if a different bar size
+is needed.
+
+Signed-flow caveat: pure tick test (uptick=buy, downtick=sell, zero-tick carry
+forward), not Lee-Ready. We don't have quotes in the trades schema. This is
+the standard fallback when only trade prints are available.
 """
 
 from __future__ import annotations
@@ -39,12 +49,14 @@ DEFAULT_SCHEMA = "trades"
 SOURCE_URL = f"databento:{DATASET}/{SYMBOL}"
 
 SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
-    "ts_event": pl.Datetime("us", "UTC"),
-    "price": pl.Float64,
-    "size": pl.Int64,
-    "side": pl.Utf8,  # native aggressor flag from Databento ('A' ask=buy / 'B' bid=sell / 'N')
-    "signed_size": pl.Int64,  # tick-rule-signed: +size for buys, -size for sells
-    "instrument_id": pl.UInt32,
+    "minute": pl.Datetime("us", "UTC"),
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    "close": pl.Float64,
+    "volume": pl.Int64,
+    "signed_volume": pl.Int64,  # +/- via tick test
+    "n_trades": pl.UInt32,
 }
 
 
@@ -107,58 +119,86 @@ def download(
     return out
 
 
-def clean(raw_path: Path | None = None) -> pl.DataFrame:
-    """Decode the Databento .dbn.zst file, sign trades via the tick rule."""
-    if raw_path is None:
-        cands = sorted((RAW / NAME).glob("trades_*.dbn.zst"))
-        if not cands:
-            raise FileNotFoundError(f"no trade files in {RAW / NAME}; run download() first")
-        raw_path = cands[-1]
-    store = db.DBNStore.from_file(str(raw_path))
-    df_pd = store.to_df(price_type="decimal")
-    df = pl.from_pandas(df_pd.reset_index())
-    df = df.rename({c: c.lower() for c in df.columns})
-    keep = [c for c in ["ts_event", "price", "size", "side", "instrument_id"] if c in df.columns]
-    df = df.select(keep)
-    df = df.with_columns(
+def _to_trades_parquet(dbn_path: Path) -> Path:
+    """Stream-decode a .dbn.zst into a parquet of raw trades (one row per print)."""
+    out = dbn_path.with_suffix(".parquet")
+    if out.exists() and out.stat().st_mtime > dbn_path.stat().st_mtime:
+        return out
+    store = db.DBNStore.from_file(str(dbn_path))
+    store.to_parquet(str(out), price_type="float", pretty_ts=True, map_symbols=False)
+    return out
+
+
+def _aggregate_to_minute_bars(trades_pq: Path) -> pl.DataFrame:
+    """trades parquet → 1-minute OHLCV with tick-rule signed volume."""
+    lazy = pl.scan_parquet(trades_pq)
+    # Standardize column names; Databento writes ts_event, price, size, side, etc.
+    lazy = lazy.select(
+        pl.col("ts_event").cast(pl.Datetime("us", "UTC")),
         pl.col("price").cast(pl.Float64),
         pl.col("size").cast(pl.Int64),
     ).sort("ts_event")
-    # Tick rule: +1 if price > prior price, -1 if <, else carry forward.
-    df = df.with_columns(
+    # Tick rule on the trade stream
+    lazy = lazy.with_columns(
         pl.when(pl.col("price") > pl.col("price").shift(1))
         .then(1)
         .when(pl.col("price") < pl.col("price").shift(1))
         .then(-1)
         .otherwise(None)
         .alias("_dir")
+    ).with_columns(pl.col("_dir").forward_fill().fill_null(0).alias("_signed"))
+    lazy = lazy.with_columns((pl.col("_signed") * pl.col("size")).cast(pl.Int64).alias("signed_size"))
+    bars = (
+        lazy.group_by_dynamic("ts_event", every="1m", closed="left")
+        .agg(
+            pl.col("price").first().alias("open"),
+            pl.col("price").max().alias("high"),
+            pl.col("price").min().alias("low"),
+            pl.col("price").last().alias("close"),
+            pl.col("size").sum().alias("volume"),
+            pl.col("signed_size").sum().alias("signed_volume"),
+            pl.len().cast(pl.UInt32).alias("n_trades"),
+        )
+        .rename({"ts_event": "minute"})
+        .sort("minute")
     )
-    df = df.with_columns(pl.col("_dir").forward_fill().fill_null(0).alias("_dir_filled"))
-    df = df.with_columns((pl.col("_dir_filled") * pl.col("size")).cast(pl.Int64).alias("signed_size"))
-    df = df.drop(["_dir", "_dir_filled"])
-    if "side" not in df.columns:
-        df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("side"))
-    df = df.with_columns(pl.col("side").cast(pl.Utf8))
-    if "instrument_id" not in df.columns:
-        df = df.with_columns(pl.lit(0, dtype=pl.UInt32).alias("instrument_id"))
-    df = df.select(list(SCHEMA.keys()))
-    return df
+    return bars.collect(engine="streaming")
+
+
+def clean(raw_path: Path | None = None) -> pl.DataFrame:
+    """Decode .dbn.zst → trades parquet → 1-minute bars with tick-rule signing."""
+    if raw_path is None:
+        cands = sorted((RAW / NAME).glob("trades_*.dbn.zst"))
+        if not cands:
+            raise FileNotFoundError(f"no trade files in {RAW / NAME}; run download() first")
+        raw_path = cands[-1]
+    trades_pq = _to_trades_parquet(raw_path)
+    log.info("%s: decoded %s → %s (%.1f MB)", NAME, raw_path.name, trades_pq.name, trades_pq.stat().st_size / 1e6)
+    bars = _aggregate_to_minute_bars(trades_pq)
+    log.info("%s: aggregated to %d 1-minute bars", NAME, bars.height)
+    return bars.select(list(SCHEMA.keys()))
 
 
 def validate(df: pl.DataFrame) -> None:
     assert_schema(df, SCHEMA)
     if df.height == 0:
-        raise ValueError("empty trades dataframe")
-    p = df["price"].drop_nulls()
-    if p.min() < 80 or p.max() > 160:
-        raise ValueError(f"ZN price out of plausible range [80, 160]: [{p.min()}, {p.max()}]")
-    if (df["size"] <= 0).any():
-        raise ValueError("non-positive trade sizes present")
-    # Sanity: signed_size sums shouldn't be wildly biased — equal proportions of
-    # buys and sells over many trades. Net imbalance >50% over the full sample
-    # would be suspicious.
-    net = df["signed_size"].sum()
-    gross = df["size"].sum()
+        raise ValueError("empty 1-min bars dataframe")
+    for col in ("open", "high", "low", "close"):
+        s = df[col].drop_nulls()
+        if s.len() == 0:
+            continue
+        if s.min() < 80 or s.max() > 160:
+            raise ValueError(f"ZN {col} out of plausible [80, 160]: [{s.min()}, {s.max()}]")
+    bad_hl = df.filter(
+        (pl.col("high") < pl.col("low")) | (pl.col("close") > pl.col("high")) | (pl.col("close") < pl.col("low"))
+    )
+    if bad_hl.height > 0:
+        raise ValueError(f"OHLC inconsistency in {bad_hl.height} bars")
+    if (df["volume"] < 0).any():
+        raise ValueError("negative volume in bars")
+    # Sanity: net signed flow shouldn't be wildly biased over a long sample.
+    net = df["signed_volume"].sum()
+    gross = df["volume"].sum()
     if gross > 0 and abs(net) / gross > 0.5:
         log.warning("%s: net signed flow imbalance %.1f%% — investigate", NAME, 100 * net / gross)
 
